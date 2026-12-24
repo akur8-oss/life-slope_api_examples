@@ -394,6 +394,44 @@ class SlopeApi:
             logging.info(f"Waiting for Projection ID {projection_id} to finish. Current status: {status}")
             time.sleep(15)  # Check once every 15 seconds if it is done
 
+    def get_archival_status(self, projection_id) -> str:
+        """Get the archival status of a projection: 'Unarchived', 'Archived' or 'Unarchiving'."""
+        return self.get_projection_details(projection_id, ["archivalStatus"])["archivalStatus"]
+
+    def unarchive_projection(self, projection_id) -> bool:
+        """Start unarchiving a projection. This does not wait for it to finish, use ensure_unarchived for that.
+
+        Returns:
+            True - The projection is being unarchived
+            False - The projection is still being archived and can only be unarchived once that is finished
+        """
+        self.__keep_alive()
+        response = self.session.post(f"{self.api_url}/Projections/{projection_id}/Unarchive")
+        if response.status_code == 400:
+            logging.info(f"Projection ID {projection_id} cannot be unarchived yet: {response.text}")
+            return False
+        self.check_response(response)
+        return True
+
+    def ensure_unarchived(self, projection_id, timeout=10800):
+        """Check if a projection is archived. If it is, unarchive it and wait until that is finished.
+        An archived projection cannot be run or reported on."""
+        start_time = time.time()
+        unarchive_started = False
+        while True:
+            archival_status = self.get_archival_status(projection_id)
+            if archival_status == "Unarchived":
+                return
+            if archival_status == "Archived":
+                # A failed unarchive sets the projection back to 'Archived'
+                if unarchive_started:
+                    raise Exception(f"Failed to unarchive projection with id: {projection_id}")
+                unarchive_started = self.unarchive_projection(projection_id)
+            if time.time() - start_time > timeout:
+                raise TimeoutError(f"Projection {projection_id} was not unarchived within {timeout} seconds.")
+            logging.info(f"Waiting for Projection ID {projection_id} to be unarchived.")
+            time.sleep(60)  # Check once every minute if it is done
+
     def generate_workbook_report(self, workbook_id: str, element_id: str, format_type: str, parameters: dict, row_limit: int = None, offset: int = None) -> dict:
         """Start a workbook report generation."""
         self.__keep_alive()

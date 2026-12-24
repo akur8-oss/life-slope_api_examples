@@ -101,6 +101,9 @@ if __name__ == '__main__':
     # }
     # api_client.update_projection(projection_id, projection_update_parameters)
 
+    # A new projection is never archived, but an existing one has to be checked before it is run or reported on
+    api_client.ensure_unarchived(projection_id)
+
     # Start Projection and wait for it to finish
     api_client.run_projection(projection_id)
     logging.info("Starting Projection")
@@ -113,5 +116,6 @@ if __name__ == '__main__':
 
     # Download Results
     if status in ["Completed", "CompletedWithErrors"]:
+        api_client.ensure_unarchived(projection_id)
         api_client.download_report(workbook_id, element_id, report_download_file_path_excel, "Excel", {"Projection-ID": f"{projection_id}"})
         api_client.download_report(workbook_id, element_id, report_download_file_path_csv, "Csv", {"Projection-ID": f"{projection_id}"})

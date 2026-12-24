@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -10,6 +11,8 @@ public class SlopeApi
     private const string ApiVersion = "v1";
 
     private readonly HttpClient _httpClient;
+    private string _refreshToken = string.Empty;
+    private DateTime _tokenExpiresUtc = DateTime.MaxValue;
 
     private SlopeApi()
     {
@@ -28,15 +31,40 @@ public class SlopeApi
     }
 
     private record AuthorizeRequest(string apiKey, string apiSecretKey);
-    private record AuthorizeResponse(string accessToken);
+    private record AuthorizeResponse(string accessToken, string refreshToken, long expiresIn);
     public async Task AuthorizeAsync(string apiKey, string apiSecretKey)
     {
         var loginRequest = new AuthorizeRequest(apiKey, apiSecretKey);
         var response = await PostAsync<AuthorizeRequest, AuthorizeResponse>(loginRequest, $"/api/{ApiVersion}/Authorize");
-        
+        SetToken(response);
+    }
+
+    private void SetToken(AuthorizeResponse response)
+    {
+        _refreshToken = response.refreshToken;
+        _tokenExpiresUtc = DateTime.UtcNow.AddSeconds(response.expiresIn);
+
         _httpClient.DefaultRequestHeaders.Accept.Clear();
         _httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", response.accessToken);
+    }
+
+    private record RefreshRequest(string refreshToken);
+    private async Task KeepAliveAsync()
+    {
+        // Refresh the token if it has less than 5 minutes left, so that it does not expire during a long wait
+        if (_tokenExpiresUtc - DateTime.UtcNow > TimeSpan.FromMinutes(5))
+        {
+            return;
+        }
+
+        // Note: Do not use session here - the refresh call must not send the current token
+        using var refreshHttpClient = new HttpClient { BaseAddress = new Uri(ApiUrl) };
+        var url = $"/api/{ApiVersion}/Authorize/Refresh";
+        var content = new StringContent(JsonSerializer.Serialize(new RefreshRequest(_refreshToken)), Encoding.UTF8, "application/json");
+        var response = await refreshHttpClient.PostAsync(url, content);
+        await CheckResponseAsync(response);
+        SetToken(DeserializeJsonOrThrow<AuthorizeResponse>(await response.Content.ReadAsStringAsync(), url));
     }
     
     private record GetUploadUrlRequest(string filePath);
@@ -234,6 +262,63 @@ public class SlopeApi
         return response.status;
     }
 
+    private record GetArchivalStatusResponse(string archivalStatus);
+    public async Task<string> GetArchivalStatusAsync(int projectionId)
+    {
+        var response = await GetAsync<GetArchivalStatusResponse>($"/api/{ApiVersion}/Projections/{projectionId}?Fields=archivalStatus");
+        return response.archivalStatus;
+    }
+
+    public async Task<bool> UnarchiveProjectionAsync(int projectionId)
+    {
+        await KeepAliveAsync();
+        var content = new StringContent(string.Empty, Encoding.UTF8, "application/json");
+        var response = await _httpClient.PostAsync($"/api/{ApiVersion}/Projections/{projectionId}/Unarchive", content);
+        if (response.StatusCode == HttpStatusCode.BadRequest)
+        {
+            // The projection is still being archived and can only be unarchived once that is finished
+            Console.WriteLine($"Projection {projectionId} cannot be unarchived yet: {await response.Content.ReadAsStringAsync()}");
+            return false;
+        }
+
+        await CheckResponseAsync(response);
+        return true;
+    }
+
+    public async Task EnsureUnarchivedAsync(int projectionId, TimeSpan? timeout = null)
+    {
+        var unarchiveTimeout = timeout ?? TimeSpan.FromHours(3);
+        var startTime = DateTime.UtcNow;
+        var unarchiveStarted = false;
+        while (true)
+        {
+            var archivalStatus = await GetArchivalStatusAsync(projectionId);
+            if (archivalStatus == "Unarchived")
+            {
+                return;
+            }
+
+            if (archivalStatus == "Archived")
+            {
+                // A failed unarchive sets the projection back to "Archived"
+                if (unarchiveStarted)
+                {
+                    throw new Exception($"Failed to unarchive projection with id: {projectionId}");
+                }
+
+                unarchiveStarted = await UnarchiveProjectionAsync(projectionId);
+            }
+
+            if (DateTime.UtcNow - startTime > unarchiveTimeout)
+            {
+                throw new TimeoutException($"Timed out waiting for projection {projectionId} to be unarchived");
+            }
+
+            Console.WriteLine("Waiting for projection to be unarchived...");
+            await Task.Delay(60000); // Check once every minute if it is done
+        }
+    }
+
     public record DownloadFileRequest(string filePath, int? version = null);
     public record DownloadFileResponse(string downloadUrl);
     public async Task DownloadFileAsync(string slopeFilePath, string outputPath, int? version = null)
@@ -275,6 +360,7 @@ public class SlopeApi
         var startTime = DateTime.UtcNow;
         while (true)
         {
+            await KeepAliveAsync();
             var statusResponse = await _httpClient.GetAsync(statusUrl);
             await CheckResponseAsync(statusResponse);
 
@@ -323,6 +409,7 @@ public class SlopeApi
 
     private async Task<TResponse> GetAsync<TResponse>(string url)
     {
+        await KeepAliveAsync();
         var response = await _httpClient.GetAsync(url);
         await CheckResponseAsync(response);
 
@@ -332,6 +419,7 @@ public class SlopeApi
     
     private async Task<TResponse?> TryGetAsync<TResponse>(string url) where TResponse : class
     {
+        await KeepAliveAsync();
         var response = await _httpClient.GetAsync(url);
         if (!response.IsSuccessStatusCode)
         {

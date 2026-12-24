@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.text.MessageFormat;
+import java.time.Duration;
 import java.util.Map;
 
 @SpringBootApplication
@@ -76,6 +77,9 @@ public class SlopeApiApplication implements CommandLineRunner {
         api.updateProjectionTable(projectionId, Parameters.TableStructureName, dataTableId);
         api.updateProjectionModelPointFile(projectionId, Parameters.ModelPointPortfolioName, Parameters.ModelPointProductName, modelPointFileId);
 
+        // A new projection is never archived, but an existing one has to be checked before it is run or reported on
+        api.ensureUnarchived(projectionId, Duration.ofHours(3));
+
         LOG.info("Starting Projection");
 
         api.runProjection(projectionId);
@@ -93,6 +97,8 @@ public class SlopeApiApplication implements CommandLineRunner {
         LOG.info("Projection Status: " + status);
 
         if (status.contains("Completed")) {
+            api.ensureUnarchived(projectionId, Duration.ofHours(3));
+
             try {
                 Files.write(Path.of(Parameters.ReportDownloadFilePathExcel),
                         api.downloadReport(Parameters.WorkbookId, Parameters.ElementId, ReportFormatType.Excel, Map.of("Projection-ID", String.valueOf(projectionId)), java.time.Duration.ofMinutes(15)).payload(),
