@@ -102,6 +102,9 @@ await apiClient.UpdateProjectionModelPointFileAsync(projectionId, new SlopeApi.U
 }));
 
 
+// A new projection is never archived, but an existing one has to be checked before it is run or reported on
+await apiClient.EnsureUnarchivedAsync(projectionId);
+
 Console.WriteLine("Starting Projection");
 await apiClient.RunProjectionAsync(projectionId);
 
@@ -119,6 +122,8 @@ Console.WriteLine($"Projection finished with status: {status}");
 // Download results only if the projection finished running
 if (status is "Completed" or "CompletedWithErrors")
 {
+    await apiClient.EnsureUnarchivedAsync(projectionId);
+
     Console.WriteLine("Saving Workbook element in Excel format");
     await apiClient.DownloadReportAsync(projectionId, workbookId, elementId, reportDownloadFilePathExcel, "Excel", new Dictionary<string, string>
     {

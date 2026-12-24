@@ -11,18 +11,24 @@ import reactor.netty.http.client.HttpClient;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
 
 public class SlopeApiService {
+    private final WebClient anonymousWebClient;
     private WebClient webClient;
+    private String refreshToken;
+    private Instant tokenExpires = Instant.MAX;
 
     public SlopeApiService() {
-        this.webClient = WebClient.builder()
+        this.anonymousWebClient = WebClient.builder()
                 .baseUrl("https://api.slopesoftware.com/api/v1")
                 .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
                 .build();
+        this.webClient = this.anonymousWebClient;
     }
 
     record AuthorizeRequest(String apiKey, String apiSecretKey){}
@@ -39,13 +45,41 @@ public class SlopeApiService {
             return new ProcessedRequestResult<>(result, null);
         }
 
-        var accessToken = String.valueOf(result.parsedJsonResponse().get("accessToken"));
-        this.webClient = this.webClient.mutate().defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken).build();
-        return new ProcessedRequestResult<>(result, new AuthorizeResponse(accessToken));
+        return new ProcessedRequestResult<>(result, new AuthorizeResponse(setToken(result.parsedJsonResponse())));
+    }
+
+    private String setToken(Map<String, Object> response) {
+        var accessToken = String.valueOf(response.get("accessToken"));
+        this.webClient = this.anonymousWebClient.mutate().defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken).build();
+        this.refreshToken = String.valueOf(response.get("refreshToken"));
+        this.tokenExpires = Instant.now().plusSeconds(((Number) response.get("expiresIn")).longValue());
+        return accessToken;
+    }
+
+    record RefreshRequest(String refreshToken){}
+    private void keepAlive() {
+        // Refresh the token if it has less than 5 minutes left, so that it does not expire during a long wait
+        if (Instant.now().plus(Duration.ofMinutes(5)).isBefore(tokenExpires)) {
+            return;
+        }
+
+        // Notes - The refresh call must not send the current token.
+        var result = anonymousWebClient.post()
+                .uri("/Authorize/Refresh")
+                .body(Mono.just(new RefreshRequest(refreshToken)), RefreshRequest.class)
+                .exchangeToMono(RequestResult::FromClientResponse)
+                .block();
+
+        if (result == null || result.hasError() || !result.parsedJsonResponse().containsKey("accessToken")) {
+            throw new RuntimeException("Failed to refresh the API token: " + (result == null ? "" : result.response()));
+        }
+
+        setToken(result.parsedJsonResponse());
     }
 
     record GetProjectionStatusResponse(String status){}
     public ProcessedRequestResult<GetProjectionStatusResponse> getProjectionStatus(int projectionId) {
+         keepAlive();
          var result = webClient.get()
                 .uri("/Projections/" + projectionId + "?Fields=status")
                 .exchangeToMono(RequestResult::FromClientResponse)
@@ -61,6 +95,7 @@ public class SlopeApiService {
 
     record IsProjectionRunningResponse(boolean isRunning){}
     public ProcessedRequestResult<IsProjectionRunningResponse> isProjectionRunning(int projectionId) {
+         keepAlive();
          var result = webClient.get()
                 .uri("/Projections/" + projectionId)
                 .exchangeToMono(RequestResult::FromClientResponse)
@@ -72,6 +107,78 @@ public class SlopeApiService {
         }
 
         return new ProcessedRequestResult<>(result, new IsProjectionRunningResponse(Boolean.parseBoolean(String.valueOf(result.parsedJsonResponse().get("isRunning")))));
+    }
+
+    record GetArchivalStatusResponse(String archivalStatus){}
+    public ProcessedRequestResult<GetArchivalStatusResponse> getArchivalStatus(int projectionId) {
+        keepAlive();
+        var result = webClient.get()
+                .uri("/Projections/" + projectionId + "?Fields=archivalStatus")
+                .exchangeToMono(RequestResult::FromClientResponse)
+                .block();
+
+        if (result == null || result.hasError() || !result.parsedJsonResponse().containsKey("archivalStatus"))
+        {
+            return new ProcessedRequestResult<>(result, null);
+        }
+
+        return new ProcessedRequestResult<>(result, new GetArchivalStatusResponse(String.valueOf(result.parsedJsonResponse().get("archivalStatus"))));
+    }
+
+    public boolean unarchiveProjection(int projectionId) {
+        keepAlive();
+        var response = webClient.post()
+                .uri("/Projections/" + projectionId + "/Unarchive")
+                .exchangeToMono(clientResponse -> clientResponse.toEntity(String.class))
+                .block();
+
+        if (response != null && response.getStatusCode().value() == 400) {
+            // The projection is still being archived and can only be unarchived once that is finished
+            SlopeApiApplication.LOG.info("Projection " + projectionId + " cannot be unarchived yet: " + response.getBody());
+            return false;
+        }
+
+        if (response == null || response.getStatusCode().isError()) {
+            throw new RuntimeException("Failed to unarchive projection " + projectionId + ": " + (response == null ? "" : response.getBody()));
+        }
+
+        return true;
+    }
+
+    public void ensureUnarchived(int projectionId, Duration timeout) {
+        var start = Instant.now();
+        var unarchiveStarted = false;
+        while (true) {
+            var result = getArchivalStatus(projectionId);
+            var archivalStatus = result.payload();
+            if (archivalStatus == null) {
+                throw new RuntimeException("Failed to get the archival status of projection " + projectionId + ": " + (result.requestResult() == null ? "" : result.requestResult().response()));
+            }
+
+            if ("Unarchived".equals(archivalStatus.archivalStatus())) {
+                return;
+            }
+
+            if ("Archived".equals(archivalStatus.archivalStatus())) {
+                // A failed unarchive sets the projection back to "Archived"
+                if (unarchiveStarted) {
+                    throw new RuntimeException("Failed to unarchive projection " + projectionId);
+                }
+                unarchiveStarted = unarchiveProjection(projectionId);
+            }
+
+            if (Duration.between(start, Instant.now()).compareTo(timeout) > 0) {
+                throw new RuntimeException("Timed out waiting for projection " + projectionId + " to be unarchived");
+            }
+
+            SlopeApiApplication.LOG.info("Waiting for projection to be unarchived...");
+            try {
+                // Check once every minute if it is done
+                Thread.sleep(60000);
+            } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+            }
+        }
     }
 
     record UploadFileRequest(String filePath){}
@@ -405,6 +512,7 @@ public class SlopeApiService {
         java.time.Duration statusTimeout = timeout != null ? timeout : java.time.Duration.ofMinutes(15);
         
         while (true) {
+            keepAlive();
             var statusResponse = webClient.get()
                 .uri(statusUrl)
                 .exchangeToMono(RequestResult::FromClientResponse)

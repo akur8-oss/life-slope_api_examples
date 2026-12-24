@@ -45,6 +45,9 @@ class Solver:
         logging.info(f"  Projection ID: {self.projection_id}")
         logging.info(f"  Pricing Target: {self.pricing_target}")
 
+        # The initial projection may have been archived since it was run
+        self.api.ensure_unarchived(self.projection_id)
+
         # Get the completed projection details and check status
         projection_details = self.api.get_projection_details(self.projection_id)
         if projection_details["isRunning"] or projection_details["status"] in ["NotStarted", "ValidationFailed"]:
